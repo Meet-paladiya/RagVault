@@ -23,17 +23,32 @@ logger = logging.getLogger(__name__)
 
 _SECTION_SCHEMA_PROMPT = """[
   {
-    "chapter": "Chapter 6: Deep Generative Models",
-    "topic": "Variational Autoencoders & Latent Distribution",
-    "summary": "Dense 1-2 sentence overview capturing the core mathematical mechanisms and concepts.",
+    "chapter": "<chapter or section title from the provided text, or empty string>",
+    "topic": "<clear conceptual topic title from the provided text>",
+    "summary": "<4-6 sentence detailed summary synthesizing all concepts, definitions, mechanisms, and examples from the provided pages>",
     "key_points": [
-      "**Encoder-Decoder Mapping**: Maps inputs to latent distributions z ~ N(mu, sigma^2) using the reparameterization trick.",
-      "**ELBO Loss**: Maximizes reconstruction probability while minimizing KL divergence: Formula: L = E[log p(x|z)] - D_KL(q(z|x)||p(z))"
+      "**<Concept Name>**: <detailed 1-2 sentence explanation from the provided text>",
+      "**<Concept Name>**: <detailed 1-2 sentence explanation from the provided text>",
+      "**<Concept Name>**: <detailed 1-2 sentence explanation from the provided text>",
+      "**<Concept Name>**: <detailed 1-2 sentence explanation from the provided text>"
     ],
     "tag": "Concept",
     "is_new_chapter": false
   }
 ]"""
+
+_TEMPLATE_ECHO_MARKERS = (
+    "variational autoencoders & latent distribution",
+    "chapter 6: deep generative models",
+    "encoder-decoder mapping",
+    "reparameterization trick",
+    "elbo loss",
+    "dense 1-2 sentence overview",
+    "<chapter or section title",
+    "<clear conceptual topic title",
+    "<4-6 sentence detailed summary",
+    "<concept name>",
+)
 
 
 def _sanitize_slide_text(text: str) -> str:
@@ -169,13 +184,14 @@ def _build_continuous_section_prompt(
     pages: list[dict[str, Any]],
     current_chapter: str | None,
 ) -> str:
+    per_page_chars = max(350, 4000 // max(1, len(pages)))
     page_context = "\n\n".join(
-        f"===== SECTION PAGES {page['page']} =====\n{page['text']}" for page in pages
+        f"===== PAGE {page['page']} =====\n{page['text'][:per_page_chars]}" for page in pages
     )
     page_numbers = ", ".join(str(page["page"]) for page in pages)
     chapter_hint = f'Chapter context: "{current_chapter}".' if current_chapter else "Document start."
 
-    return f"""You are an expert tutor creating a concise, high-yield 2-page exam revision summary for "{filename}".
+    return f"""You are an expert tutor creating a thorough, detailed exam revision summary for "{filename}" covering pages {page_numbers}.
 {chapter_hint}
 
 Content covering pages: {page_numbers}.
@@ -183,11 +199,11 @@ Content covering pages: {page_numbers}.
 CRITICAL INSTRUCTIONS:
 1. TOPIC: Conceptual subject title (e.g. "Image Enhancement & Spatial Filtering", "Derivative Operators & Edge Detection").
    - NEVER include page numbers or page ranges (e.g. "Pages 1-4") or the word "Summary".
-2. CONCISE SUMMARY:
-   - Provide a dense, high-yield 1-2 sentence overview synthesizing the core concepts across these pages.
-3. MERGED KEY POINTS (EXACTLY 2-3 BULLETS):
-   - Merge related points together.
-   - Start each point with a bold keyword concept: "**Concept/Mechanism**: Brief explanation with formula if applicable".
+2. DETAILED SUMMARY (4-6 SENTENCES):
+   - Write a thorough 4-6 sentence paragraph synthesizing ALL key ideas, definitions, mechanisms, comparisons, and conclusions across these {len(pages)} pages (do NOT write just 1-2 short sentences).
+3. KEY POINTS (4-6 DETAILED BULLETS):
+   - Extract 4-6 rich bullet points covering important sub-topics, formulas, steps, and examples from every page in this batch.
+   - Start each point with a bold keyword concept: "**Concept/Mechanism**: Detailed 1-2 sentence explanation with formula or example if applicable".
 4. OUTPUT:
    - ONLY a valid JSON array matching the schema below. Tag must be "Concept", "Definition", or "Formula".
 
@@ -209,6 +225,7 @@ async def _call_llm_json(prompt: str) -> str:
             "model": cfg.llm_model,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.2,
+            "max_tokens": 750,
             "stream": False,
         }),
         # 2. Alternative direct port 8080 (llama.cpp server direct port)
@@ -216,6 +233,7 @@ async def _call_llm_json(prompt: str) -> str:
             "model": cfg.llm_model,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.2,
+            "max_tokens": 750,
             "stream": False,
         }),
         # 3. Native Ollama API
@@ -246,19 +264,43 @@ async def _call_llm_json(prompt: str) -> str:
     raise RuntimeError("All LLM endpoints failed")
 
 
+def _extract_structured_lines(page_batch: list[dict[str, Any]]) -> list[str]:
+    """Extract clean, complete lines/sentences from slide or document pages without merging unrelated headings."""
+    drop_patterns = [
+        re.compile(r'^\s*(prepared\s+by|presented\s+by|assistant\s+professor|associate\s+professor|prof\.|professor|dr\.|department|scet|surat|university|college|faculty)\b', re.IGNORECASE),
+        re.compile(r'^\s*(lecture\s+\d+|slide\s+\d+|chapter\s+\d+|module\s+\d+|page\s+\d+)\s*$', re.IGNORECASE),
+        re.compile(r'^\s*[-+]?\d+(\.\d+)?\s*$'),
+        re.compile(r'^\s*[-+*=/_~^#\(\)\{\}\[\]\.,;:\'"|·•]+\s*$'),
+    ]
+    items: list[str] = []
+    for p in page_batch:
+        raw_text = p.get("text", "")
+        for line in raw_text.splitlines():
+            stripped = line.strip()
+            if not stripped or any(pat.search(stripped) for pat in drop_patterns):
+                continue
+            cleaned = re.sub(r'^[·•\-\*]+\s*', '', stripped)
+            cleaned = re.sub(r'[·•]{2,}', ' ', cleaned).replace('·', ' ')
+            cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+            if len(cleaned) >= 12 and any(c.isalpha() for c in cleaned):
+                items.append(cleaned)
+    return items
+
+
 def _generate_clean_fallback_card(
     page_batch: list[dict[str, Any]],
     filename: str,
     batch_idx: int,
     current_chapter: str | None,
 ) -> dict[str, Any]:
-    """Synthesize a coherent, clean fallback card when LLM is unavailable."""
+    """Synthesize a rich, structured, non-truncated fallback card directly from the batch pages."""
     batch_page_nums = [p["page"] for p in page_batch]
     p_start = batch_page_nums[0]
     p_end = batch_page_nums[-1]
 
     sanitized_pages = [_sanitize_slide_text(p["text"]) for p in page_batch]
     combined_clean = " ".join(t for t in sanitized_pages if t).strip()
+    structured_lines = _extract_structured_lines(page_batch)
 
     topic = None
     for p in page_batch:
@@ -269,34 +311,60 @@ def _generate_clean_fallback_card(
         topic = _detect_chapter_heading(combined_clean) or f"Core Topic {batch_idx + 1}"
     topic = _clean_topic_title(topic)
 
-    sentences = re.split(r'(?<=[.!?])\s+(?=[A-Z])', combined_clean)
+    sentences = re.split(r'(?<=[.!?])\s+(?=[A-Z0-9])', combined_clean)
     valid_sentences = [
         s.strip() for s in sentences
         if len(s.strip()) > 25 and not re.search(r'^\s*[-+]?\d+', s) and any(c.isalpha() for c in s)
     ]
 
-    summary = ""
-    if valid_sentences:
-        summary = " ".join(valid_sentences[:2])
-        if len(summary) > 280:
-            summary = summary[:277] + "..."
-    else:
-        summary = f"Core theoretical and practical principles presented in pages {p_start} through {p_end}."
+    # Build a rich summary ending on a complete sentence/line without mid-word truncation
+    summary_parts: list[str] = []
+    summary_len = 0
+    summary_pool = valid_sentences if len(valid_sentences) >= 2 else structured_lines
+    for item in summary_pool:
+        if summary_parts and summary_len + len(item) + 1 > 650:
+            break
+        if len(item) > 650 and not summary_parts:
+            cut = item[:650].rsplit(' ', 1)[0].rstrip(' ,;:-')
+            summary_parts.append(cut + "." if cut and not cut.endswith(('.', '!', '?')) else cut)
+            break
+        summary_parts.append(item if item.endswith(('.', '!', '?')) else f"{item}.")
+        summary_len += len(item) + 1
+        if len(summary_parts) >= 5:
+            break
 
-    key_points = []
-    for s in valid_sentences[2:6]:
-        words = s.split()
-        if len(words) >= 4:
-            lead = " ".join(words[:2]).strip(':,.-')
-            rest = " ".join(words[2:])
-            key_points.append(f"**{lead.title()}**: {rest}")
-        if len(key_points) >= 2:
+    summary = " ".join(summary_parts).strip()
+    if not summary:
+        summary = f"Core theoretical and practical concepts covered in {filename}."
+
+    # Build 4-6 distinct, readable key points from remaining lines/sentences
+    used_text = set(summary_parts)
+    point_candidates = [
+        item for item in (structured_lines + valid_sentences)
+        if item not in used_text and (item + ".") not in used_text and len(item) >= 20
+    ]
+    # Deduplicate while preserving order
+    seen_pts: set[str] = set()
+    key_points: list[str] = []
+    for cand in point_candidates:
+        norm = cand.lower()
+        if norm in seen_pts:
+            continue
+        seen_pts.add(norm)
+        if len(cand) > 220:
+            cand = cand[:220].rsplit(' ', 1)[0].rstrip(' ,;:-') + "."
+        colon_match = re.match(r'^([A-Za-z0-9\s\-/()&,+]{3,32}):\s+(.+)$', cand)
+        if colon_match:
+            key_points.append(f"**{colon_match.group(1).strip()}**: {colon_match.group(2).strip()}")
+        else:
+            key_points.append(cand)
+        if len(key_points) >= 5:
             break
 
     if not key_points:
         key_points = [
-            f"**Key Mechanism**: Core concepts and methodologies outlined in {filename}.",
-            "**Key Application**: Analytical methods and structural foundations for revision.",
+            f"**Core Concept**: Key mechanisms and analytical principles from {filename}.",
+            "**Practical Application**: Implementation workflow, tradeoffs, and evaluation strategies.",
         ]
 
     return {
@@ -304,7 +372,7 @@ def _generate_clean_fallback_card(
         "chapter": _clean_topic_title(current_chapter) if current_chapter else "",
         "topic": topic,
         "summary": summary,
-        "key_points": _merge_points_for_brevity(key_points, max_points=2),
+        "key_points": key_points[:5],
         "source": filename,
         "page": p_start,
         "page_end": p_end,
@@ -366,11 +434,41 @@ def _parse_and_repair_json(text: str) -> list[dict[str, Any]]:
     return []
 
 
+def _is_hallucinated_template_card(
+    card: dict[str, Any],
+    source_text: str,
+) -> bool:
+    """Reject LLM cards that echoed prompt schema placeholders instead of the actual document."""
+    combined_card = " ".join([
+        str(card.get("chapter", "")),
+        str(card.get("topic", "")),
+        str(card.get("summary", "")),
+        " ".join(str(p) for p in card.get("key_points", [])),
+    ]).lower()
+    src_lower = source_text.lower()
+
+    for marker in _TEMPLATE_ECHO_MARKERS:
+        if marker in combined_card and marker not in src_lower:
+            return True
+
+    # Ensure meaningful lexical grounding in the batch text
+    card_words = {
+        w for w in re.findall(r'[a-z]{4,}', combined_card)
+        if w not in {"that", "this", "with", "from", "into", "their", "these", "those", "which", "about", "using", "across", "pages", "concept"}
+    }
+    if card_words:
+        src_words = set(re.findall(r'[a-z]{4,}', src_lower))
+        if src_words and len(card_words & src_words) == 0:
+            return True
+    return False
+
+
 def _normalise_cards(
     cards_raw: list[dict[str, Any]],
     filename: str,
     default_chapter: str = "General",
     fallback_pages: list[int] | None = None,
+    source_text: str = "",
 ) -> list[dict[str, Any]]:
     valid = []
     allowed_tags = {"Concept", "Definition", "Formula", "Takeaway"}
@@ -385,24 +483,30 @@ def _normalise_cards(
 
             kp_raw = raw.get("key_points", [])
             key_points_raw = [str(p).strip() for p in kp_raw if str(p).strip()] if isinstance(kp_raw, list) else []
-            key_points = _merge_points_for_brevity(key_points_raw, max_points=3)
+            key_points = _merge_points_for_brevity(key_points_raw, max_points=6)
 
             if not summary and not key_points:
+                continue
+            if source_text and _is_hallucinated_template_card(
+                {"chapter": raw.get("chapter", ""), "topic": topic, "summary": summary, "key_points": key_points},
+                source_text,
+            ):
+                logger.warning("[NOTES] Rejected LLM template-echo card '%s' for %s", topic, filename)
                 continue
 
             tag = str(raw.get("tag", "Concept")).capitalize()
             if tag not in allowed_tags:
                 tag = "Concept"
 
-            p_start_raw = raw.get("page_start", raw.get("page", 1))
+            p_start_raw = raw.get("page_start") if raw.get("page_start") is not None else raw.get("page")
             try:
-                page_start = int(p_start_raw) if str(p_start_raw).strip().isdigit() else (fallback_pages[0] if fallback_pages else 1)
+                page_start = int(p_start_raw) if p_start_raw is not None and str(p_start_raw).strip().isdigit() else (fallback_pages[0] if fallback_pages else 1)
             except Exception:
                 page_start = fallback_pages[0] if fallback_pages else 1
 
-            p_end_raw = raw.get("page_end", page_start)
+            p_end_raw = raw.get("page_end")
             try:
-                page_end = int(p_end_raw) if str(p_end_raw).strip().isdigit() else (fallback_pages[-1] if fallback_pages else page_start)
+                page_end = int(p_end_raw) if p_end_raw is not None and str(p_end_raw).strip().isdigit() else (fallback_pages[-1] if fallback_pages else page_start)
             except Exception:
                 page_end = fallback_pages[-1] if fallback_pages else page_start
 
@@ -432,7 +536,7 @@ def _normalise_cards(
 
 
 async def generate_notes(db: AsyncSession, chat_id: str) -> Note:
-    """Generate chapter-aware, continuous study notes strictly budgeted to ~2 pages."""
+    """Generate chapter-aware study notes in consecutive 4-page batches across all document pages."""
     cid = UUID(str(chat_id)) if not isinstance(chat_id, UUID) else chat_id
     chat_res = await db.execute(select(Chat).where(Chat.id == cid))
     chat = chat_res.scalar_one_or_none()
@@ -458,10 +562,7 @@ async def generate_notes(db: AsyncSession, chat_id: str) -> Note:
         current_chapter: str | None = None
         file_cards: list[dict[str, Any]] = []
 
-        total_pages = len(page_items)
-        # Target 4 to 5 thematic blocks total across the document so the notes fit cleanly on 2 pages
-        target_cards = 4 if total_pages <= 20 else 5
-        batch_size = max(1, (total_pages + target_cards - 1) // target_cards)
+        batch_size = 4
 
         for batch_idx, start in enumerate(range(0, len(page_items), batch_size)):
             page_batch = page_items[start:start + batch_size]
@@ -484,14 +585,16 @@ async def generate_notes(db: AsyncSession, chat_id: str) -> Note:
                 async with ollama_generation_gate:
                     raw = await _call_llm_json(prompt)
                 parsed = _parse_and_repair_json(raw)
+                batch_source_text = " ".join(p["text"] for p in sanitized_batch)
                 normalized = _normalise_cards(
                     parsed,
                     filename,
                     default_chapter=current_chapter or "",
                     fallback_pages=batch_page_nums,
+                    source_text=batch_source_text,
                 )
                 if normalized:
-                    # Enforce 1 comprehensive card per batch to keep overall document at 4-5 cards
+                    # Keep one consolidated summary card per 4-page batch
                     parsed_batch = normalized[:1]
                     if normalized[-1].get("chapter"):
                         current_chapter = normalized[-1]["chapter"]
@@ -537,15 +640,60 @@ async def generate_notes(db: AsyncSession, chat_id: str) -> Note:
     return note
 
 
+def _wrap_text_by_width(
+    text: str,
+    font_obj: Any,
+    fontsize: float,
+    first_max_width: float,
+    max_width: float,
+) -> list[str]:
+    """Wrap text into lines that fit within the measured point widths."""
+    words = text.split()
+    if not words:
+        return []
+
+    lines: list[str] = []
+    current = ""
+    limit = max(20.0, first_max_width)
+
+    for word in words:
+        candidate = f"{current} {word}".strip() if current else word
+        if font_obj.text_length(candidate, fontsize=fontsize) <= limit:
+            current = candidate
+            continue
+
+        if current:
+            lines.append(current)
+            current = ""
+            limit = max_width
+
+        # Split an overlong single token so it never overflows the margin
+        if font_obj.text_length(word, fontsize=fontsize) <= limit:
+            current = word
+        else:
+            chunk = ""
+            for ch in word:
+                if chunk and font_obj.text_length(chunk + ch, fontsize=fontsize) > limit:
+                    lines.append(chunk)
+                    chunk = ch
+                    limit = max_width
+                else:
+                    chunk += ch
+            current = chunk
+
+    if current:
+        lines.append(current)
+    return lines
+
+
 def build_single_file_notes_pdf(
     filename: str,
     cards: list[dict[str, Any]],
     chat_title: str = "Knowledge Space",
 ) -> bytes:
     """
-    Render concise, high-yield revision notes tailored to strictly ~2 pages.
-    New topics are prominently bolded with visually distinct headers,
-    key points are merged for brevity, and page labels or 'Summary' badges are excluded.
+    Render concise, high-yield revision notes across as many pages as needed
+    to include all generated summary cards.
     """
     import fitz
 
@@ -560,21 +708,38 @@ def build_single_file_notes_pdf(
     page = document.new_page(width=PAGE_WIDTH, height=PAGE_HEIGHT)
     current_page_num = 1
     cursor_y = 38.0
+    font_reg = fitz.Font("helv")
+    font_bold = fitz.Font("hebo")
+
+    def _draw_text(
+        x: float,
+        y: float,
+        text: str,
+        font_obj: fitz.Font,
+        fontsize: float,
+        color: tuple[float, float, float],
+    ) -> fitz.Point:
+        tw = fitz.TextWriter(page.rect)
+        _, end_pt = tw.append((x, y), text, font=font_obj, fontsize=fontsize)
+        tw.write_text(page, color=color)
+        return end_pt
 
     def start_new_page() -> bool:
         nonlocal page, current_page_num, cursor_y
-        if current_page_num >= 2:
-            return False  # Strict 2-page limit!
         page = document.new_page(width=PAGE_WIDTH, height=PAGE_HEIGHT)
         current_page_num += 1
         clean_name = _clean_topic_title(filename.rsplit(".", 1)[0] if "." in filename else filename)
-        # Running top header on Page 2
-        page.insert_text(
-            (LEFT_MARGIN, 34.0),
-            f"EXAM REVISION NOTES: {clean_name.upper()} (CONTINUED)",
-            fontsize=8.0,
-            fontname="hebo",
-            color=(0.35, 0.42, 0.52),
+        header_text = f"EXAM REVISION NOTES: {clean_name.upper()} (CONTINUED)"
+        while len(header_text) > 25 and font_bold.text_length(header_text, fontsize=8.0) > USABLE_WIDTH:
+            header_text = header_text[:-15] + "... (CONTINUED)"
+        # Running top header on continuation pages
+        _draw_text(
+            LEFT_MARGIN,
+            34.0,
+            header_text,
+            font_bold,
+            8.0,
+            (0.35, 0.42, 0.52),
         )
         page.draw_line(
             fitz.Point(LEFT_MARGIN, 38.0),
@@ -594,32 +759,51 @@ def build_single_file_notes_pdf(
         prefix_bold: str | None = None,
     ) -> bool:
         nonlocal cursor_y
-        font = "hebo" if bold else "helv"
+        font_obj = font_bold if bold else font_reg
         line_height = size + 3.2
+        max_width = USABLE_WIDTH - indent
+        x_pos = LEFT_MARGIN + indent
 
         norm_text = " ".join(text.split())
         if not norm_text and not prefix_bold:
             return True
 
-        full_line = f"{prefix_bold} {norm_text}".strip() if prefix_bold else norm_text
-        wrap_chars = max(45, int((USABLE_WIDTH - indent) / (size * 0.52)))
-        wrapped_lines = textwrap.wrap(full_line, width=wrap_chars, break_long_words=False) or [""]
+        if prefix_bold:
+            prefix_clean = prefix_bold.strip()
+            # Keep a clear space after bullet/label so starting words never collide
+            prefix_draw = f"{prefix_clean}  " if prefix_clean == "•" else f"{prefix_clean} "
+            prefix_w = font_bold.text_length(prefix_draw, fontsize=size)
+            first_body_width = max_width - prefix_w
 
-        for idx, line in enumerate(wrapped_lines):
+            if norm_text:
+                if first_body_width < 50.0:
+                    wrapped_lines = [""] + _wrap_text_by_width(norm_text, font_reg, size, max_width, max_width)
+                else:
+                    wrapped_lines = _wrap_text_by_width(norm_text, font_reg, size, first_body_width, max_width)
+            else:
+                wrapped_lines = [""]
+
+            for idx, body_line in enumerate(wrapped_lines):
+                if cursor_y + line_height > BOTTOM_LIMIT:
+                    if not start_new_page():
+                        return False
+
+                if idx == 0:
+                    end_pt = _draw_text(x_pos, cursor_y, prefix_draw, font_bold, size, (0.06, 0.18, 0.42))
+                    if body_line:
+                        _draw_text(end_pt.x, cursor_y, body_line, font_reg, size, color)
+                else:
+                    _draw_text(x_pos, cursor_y, body_line, font_reg, size, color)
+
+                cursor_y += line_height
+            return True
+
+        wrapped_lines = _wrap_text_by_width(norm_text, font_obj, size, max_width, max_width) or [""]
+        for line in wrapped_lines:
             if cursor_y + line_height > BOTTOM_LIMIT:
                 if not start_new_page():
                     return False
-
-            x_pos = LEFT_MARGIN + indent
-            if idx == 0 and prefix_bold and line.startswith(prefix_bold):
-                page.insert_text((x_pos, cursor_y), prefix_bold, fontsize=size, fontname="hebo", color=(0.06, 0.18, 0.42))
-                p_width = fitz.get_text_length(prefix_bold + " ", fontname="hebo", fontsize=size)
-                remainder = line[len(prefix_bold):].strip()
-                if remainder:
-                    page.insert_text((x_pos + p_width, cursor_y), remainder, fontsize=size, fontname="helv", color=color)
-            else:
-                page.insert_text((x_pos, cursor_y), line, fontsize=size, fontname=font, color=color)
-
+            _draw_text(x_pos, cursor_y, line, font_obj, size, color)
             cursor_y += line_height
 
         return True
@@ -628,19 +812,15 @@ def build_single_file_notes_pdf(
     clean_doc_name = filename.rsplit(".", 1)[0] if "." in filename else filename
     clean_doc_name = _clean_topic_title(clean_doc_name).upper()
 
-    page.insert_text((LEFT_MARGIN, cursor_y), f"EXAM REVISION NOTES: {clean_doc_name}", fontsize=13.0, fontname="hebo", color=(0.06, 0.18, 0.42))
-    cursor_y += 16.0
+    add_wrapped_text(f"EXAM REVISION NOTES: {clean_doc_name}", size=13.0, bold=True, color=(0.06, 0.18, 0.42))
     sub = f"Source: {filename}   |   Knowledge Space: {chat_title}   |   High-Yield Consolidated Review"
-    page.insert_text((LEFT_MARGIN, cursor_y), sub, fontsize=8.0, fontname="helv", color=(0.42, 0.46, 0.52))
-    cursor_y += 8.0
+    add_wrapped_text(sub, size=8.0, color=(0.42, 0.46, 0.52))
+    cursor_y += 2.0
     page.draw_line(fitz.Point(LEFT_MARGIN, cursor_y), fitz.Point(RIGHT_MARGIN, cursor_y), color=(0.7, 0.75, 0.82), width=1.0)
     cursor_y += 14.0
 
     last_chapter: str | None = None
     for idx, card in enumerate(cards, start=1):
-        if current_page_num > 2:
-            break
-
         chapter = _clean_topic_title(card.get("chapter") or "")
         is_new_ch = card.get("is_new_chapter") or (chapter and chapter != last_chapter)
 
@@ -650,71 +830,91 @@ def build_single_file_notes_pdf(
                 if not start_new_page():
                     break
             cursor_y += 2.0
-            page.insert_text((LEFT_MARGIN, cursor_y), f"SECTION: {chapter.upper()}", fontsize=9.0, fontname="hebo", color=(0.25, 0.35, 0.55))
-            cursor_y += 12.0
+            add_wrapped_text(f"SECTION: {chapter.upper()}", size=9.0, bold=True, color=(0.25, 0.35, 0.55))
 
         topic = _clean_topic_title(card.get("topic") or f"Core Concept {idx}")
         topic = re.sub(r'^[•·\-\s]+', '', topic).strip()
 
-        if cursor_y + 60 > BOTTOM_LIMIT:
+        topic_lines = _wrap_text_by_width(
+            f"{idx}. {topic.upper()}",
+            font_bold,
+            9.6,
+            USABLE_WIDTH - 24.0,
+            USABLE_WIDTH - 24.0,
+        ) or [f"{idx}. CORE CONCEPT"]
+        banner_height = 16.0 + max(0, len(topic_lines) - 1) * 12.0
+
+        if cursor_y + banner_height + 44 > BOTTOM_LIMIT:
             if not start_new_page():
                 break
 
-        # Prominently Bold New Topic Header with soft banner
+        # Prominently Bold New Topic Header with soft banner (no source page numbers)
         cursor_y += 3.0
         page.draw_rect(
-            fitz.Rect(LEFT_MARGIN, cursor_y - 10, RIGHT_MARGIN, cursor_y + 6),
+            fitz.Rect(LEFT_MARGIN, cursor_y - 10, RIGHT_MARGIN, cursor_y - 10 + banner_height),
             color=None,
             fill=(0.94, 0.96, 0.99),
         )
         page.draw_line(
             fitz.Point(LEFT_MARGIN, cursor_y - 10),
-            fitz.Point(LEFT_MARGIN, cursor_y + 6),
+            fitz.Point(LEFT_MARGIN, cursor_y - 10 + banner_height),
             color=(0.12, 0.35, 0.7),
             width=2.5,
         )
-        page.insert_text((LEFT_MARGIN + 8, cursor_y), f"■  {idx}. {topic.upper()}", fontsize=9.6, fontname="hebo", color=(0.06, 0.18, 0.42))
-        cursor_y += 14.0
+        page.draw_rect(
+            fitz.Rect(LEFT_MARGIN + 8, cursor_y - 6.2, LEFT_MARGIN + 13.5, cursor_y - 0.7),
+            color=None,
+            fill=(0.06, 0.18, 0.42),
+        )
+        for t_line in topic_lines:
+            _draw_text(LEFT_MARGIN + 18, cursor_y, t_line, font_bold, 9.6, (0.06, 0.18, 0.42))
+            cursor_y += 12.0
+        cursor_y += 2.0
 
         summary = card.get("summary", "").strip()
         if summary:
             summary_clean = _sanitize_slide_text(summary)
-            summary_clean = re.sub(r'(?i)\bpages?\s*\d+([–\-]\d+)?\b', '', summary_clean).strip()
-            summary_clean = re.sub(r'(?i)\b(summary|overview)\b:?', '', summary_clean).strip()
+            summary_clean = re.sub(r'(?i)^(summary|overview)\s*:\s*', '', summary_clean).strip()
             if summary_clean:
                 if not add_wrapped_text(summary_clean, size=8.5, color=(0.2, 0.22, 0.26), indent=6):
                     break
                 cursor_y += 3.0
 
         key_points = card.get("key_points", [])
-        merged_points = _merge_points_for_brevity(key_points, max_points=3)
+        merged_points = _merge_points_for_brevity(key_points, max_points=6)
         for pt in merged_points:
             pt_clean = _sanitize_slide_text(pt)
-            pt_clean = re.sub(r'(?i)\bpages?\s*\d+([–\-]\d+)?\b', '', pt_clean).strip()
             pt_clean = re.sub(r'(?i)\bkey fact:\s*', '', pt_clean).strip()
             if not pt_clean or len(pt_clean) < 5:
                 continue
 
-            match = re.match(r'^\*{0,2}([A-Za-z0-9\s\-/]+)\*{0,2}:\s*(.*)$', pt_clean)
-            if match and len(match.group(1)) <= 35:
-                lead_kw = f"• {match.group(1).strip()}:"
-                body = match.group(2).strip()
+            match = (
+                re.match(r'^\*\*([^*]{1,35}?)\*\*:\s+(.*)$', pt_clean)
+                or re.match(r'^\*{0,2}([A-Za-z0-9\s\-/()&,+]+?)\*{0,2}:\s+(.*)$', pt_clean)
+            )
+            if match and len(match.group(1).strip()) <= 35:
+                lead_kw = f"• {match.group(1).strip().strip('*')}:"
+                body = match.group(2).strip().replace("**", "")
                 if not add_wrapped_text(body, size=8.3, color=(0.15, 0.17, 0.2), indent=12, prefix_bold=lead_kw):
                     break
             else:
                 lead_kw = "•"
-                if not add_wrapped_text(pt_clean, size=8.3, color=(0.15, 0.17, 0.2), indent=12, prefix_bold=lead_kw):
+                if not add_wrapped_text(pt_clean.replace("**", ""), size=8.3, color=(0.15, 0.17, 0.2), indent=12, prefix_bold=lead_kw):
                     break
 
         cursor_y += 8.0
 
-    # ── Stamp Footers on all pages (Max 2 pages) ──
+    # ── Stamp Footers on all pages ──
     total_pages = len(document)
     for p_idx in range(total_pages):
         p = document[p_idx]
         p.draw_line(fitz.Point(LEFT_MARGIN, 810.0), fitz.Point(RIGHT_MARGIN, 810.0), color=(0.85, 0.88, 0.92), width=0.5)
-        p.insert_text((LEFT_MARGIN, 822.0), "RagVault AI Knowledge Hub • High-Yield Revision Summary", fontsize=7.5, fontname="helv", color=(0.5, 0.55, 0.6))
-        p.insert_text((RIGHT_MARGIN - 52.0, 822.0), f"Page {p_idx + 1} of {total_pages}", fontsize=7.5, fontname="helv", color=(0.5, 0.55, 0.6))
+        tw_left = fitz.TextWriter(p.rect)
+        tw_left.append((LEFT_MARGIN, 822.0), "RagVault AI Knowledge Hub • High-Yield Revision Summary", font=font_reg, fontsize=7.5)
+        tw_left.write_text(p, color=(0.5, 0.55, 0.6))
+        tw_right = fitz.TextWriter(p.rect)
+        tw_right.append((RIGHT_MARGIN - 52.0, 822.0), f"Page {p_idx + 1} of {total_pages}", font=font_reg, fontsize=7.5)
+        tw_right.write_text(p, color=(0.5, 0.55, 0.6))
 
     return document.tobytes(garbage=4, deflate=True)
 
@@ -848,7 +1048,6 @@ async def generate_remedial_quiz_notes(
                 "summary": f"Question: {q_text}\n• Your Answer: {user_opt_str}\n• Correct Answer: {correct_opt_str}\n\nExplanation: {explanation}",
                 "key_points": [
                     f"Correct Answer: {correct_opt_str}",
-                    f"Key Concept: {explanation[:120]}",
                 ],
                 "source": f"Quiz: {quiz.topic}",
                 "page": i,
@@ -885,18 +1084,25 @@ def build_remedial_notes_pdf(note: Note) -> bytes:
 
     document = fitz.open()
     page = document.new_page()
+    margin = 54.0
+    usable_width = page.rect.width - (2 * margin)
     cursor_y = 54.0
+    font_reg = fitz.Font("helv")
+    font_bold = fitz.Font("hebo")
 
     def add_text(text: str, size: float = 10.5, bold: bool = False) -> None:
         nonlocal page, cursor_y
-        font = "hebo" if bold else "helv"
+        font_obj = font_bold if bold else font_reg
         for line in text.splitlines() or [""]:
-            wrapped_lines = textwrap.wrap(line, width=105, break_long_words=False, break_on_hyphens=False) or [""]
+            wrapped_lines = _wrap_text_by_width(line, font_obj, size, usable_width, usable_width) or [""]
             for wrapped_line in wrapped_lines:
                 if cursor_y > 760:
                     page = document.new_page()
                     cursor_y = 54.0
-                page.insert_text((54, cursor_y), wrapped_line, fontsize=size, fontname=font)
+                if wrapped_line:
+                    tw = fitz.TextWriter(page.rect)
+                    tw.append((margin, cursor_y), wrapped_line, font=font_obj, fontsize=size)
+                    tw.write_text(page, color=(0, 0, 0))
                 cursor_y += size + 4
 
     add_text(note.title, 16, True)

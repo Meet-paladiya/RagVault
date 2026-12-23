@@ -64,7 +64,7 @@ export function NotesCardsView({ notes, onRegenerate, onDownloadPdf, isRegenerat
             </Badge>
           </div>
           <p className="text-[11px] text-muted-foreground mt-0.5">
-            Consolidated 2-page revision summary covering all major concepts. Download separate PDFs in a ZIP archive.
+            4-page section summaries covering all document pages. Download PDF notes or a ZIP archive.
           </p>
         </div>
 
